@@ -41,6 +41,8 @@ type globals struct {
 	accountID string
 	region    string
 	autoApp   bool
+	verify    bool
+	targets   []string
 
 	// Seams. Nil means the real AWS/terraform path; a test supplies fakes so the happy
 	// path is exercised without credentials or a terraform binary. Unexported, so no
@@ -115,6 +117,7 @@ func newRoot(g *globals) *cobra.Command {
 
 	root.AddCommand(
 		whoamiCmd(g),
+		doctorCmd(g),
 		planCmd(g),
 		applyCmd(g),
 		app.NewVersionCommand(app.BuildInfo{Version: version, Commit: commit, BuildTime: buildTime}),
@@ -145,7 +148,7 @@ func loadProject() (project.Project, error) {
 }
 
 func whoamiCmd(g *globals) *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "whoami",
 		Short: "Show which project, stack, environments and role govern this directory",
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -175,6 +178,11 @@ func whoamiCmd(g *globals) *cobra.Command {
 					_, _ = fmt.Fprintf(out, "  %-6s %-5s %s\n", env, purpose, name)
 				}
 			}
+			if g.verify {
+				if err := verifyAssumable(cmd, g, p); err != nil {
+					return err
+				}
+			}
 			if len(p.CostCenters) == 0 {
 				_, _ = fmt.Fprintf(out, "cost centers  NONE — this stack sets no cost_center, so its "+
 					"deployer role has no permissions boundary\n")
@@ -184,6 +192,9 @@ func whoamiCmd(g *globals) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&g.verify, "verify", false,
+		"additionally call STS to check each role can actually be assumed from here")
+	return cmd
 }
 
 func planCmd(g *globals) *cobra.Command {
@@ -196,14 +207,15 @@ func planCmd(g *globals) *cobra.Command {
 				return err
 			}
 			res, err := g.planner()(cmd.Context(), tfaction.PlanOptions{
-				Root:      p.Root,
-				Stack:     p.Stack,
-				Env:       g.env,
-				Creds:     creds,
-				Stdin:     cmd.InOrStdin(),
-				Stdout:    cmd.OutOrStdout(),
-				Stderr:    cmd.ErrOrStderr(),
-				ExtraArgs: args,
+				Root:       p.Root,
+				Stack:      p.Stack,
+				Env:        g.env,
+				Creds:      creds,
+				Stdin:      cmd.InOrStdin(),
+				Stdout:     cmd.OutOrStdout(),
+				Stderr:     cmd.ErrOrStderr(),
+				ExtraArgs:  append(targetArgs(g.targets), args...),
+				EnsureInit: ensureInitForEnv(p, p.Envs[g.env]),
 			})
 			if err != nil {
 				return err
@@ -217,6 +229,8 @@ func planCmd(g *globals) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringSliceVar(&g.targets, "target", nil,
+		"restrict the plan to these resource addresses (repeatable)")
 	return cmd
 }
 
@@ -237,8 +251,9 @@ func applyCmd(g *globals) *cobra.Command {
 				Stdin:       cmd.InOrStdin(),
 				Stdout:      cmd.OutOrStdout(),
 				Stderr:      cmd.ErrOrStderr(),
-				ExtraArgs:   args,
+				ExtraArgs:   append(targetArgs(g.targets), args...),
 				AutoApprove: g.autoApp,
+				EnsureInit:  ensureInitForEnv(p, p.Envs[g.env]),
 			})
 			if err != nil {
 				return err
@@ -250,6 +265,9 @@ func applyCmd(g *globals) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&g.autoApp, "auto-approve", false, "skip the interactive approval prompt")
+	cmd.Flags().StringSliceVar(&g.targets, "target", nil,
+		"restrict to these resource addresses (repeatable). The role rollout applies one "+
+			"IAM resource at a time; hand-assembling six -target flags is where mistakes live")
 	return cmd
 }
 
