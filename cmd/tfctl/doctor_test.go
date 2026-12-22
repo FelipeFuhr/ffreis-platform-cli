@@ -25,7 +25,11 @@ import (
 // and carries a comment recording the same corruption; this is the Go-side equivalent.
 func fixtureGit(t *testing.T, root string, args ...string) error {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", root}, args...)...)
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skipf("git not on PATH: %v", err)
+	}
+	cmd := exec.CommandContext(t.Context(), gitBin, append([]string{"-C", root}, args...)...)
 	cmd.Env = gitEnv()
 	return cmd.Run()
 }

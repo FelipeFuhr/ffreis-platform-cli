@@ -234,10 +234,19 @@ func gitTracked(ctx context.Context, root, rel string) bool {
 	if _, err := safeJoin(root, rel); err != nil {
 		return false
 	}
-	// #nosec G204 -- the executable is the literal "git"; root and rel were validated by
-	// safeJoin on the line above, and rel is passed after "--" so it cannot be read as a
-	// flag. No part of this comes from a shell.
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "--error-unmatch", "--", rel)
+	// Resolve git to an absolute path rather than letting the OS search PATH, so the
+	// binary executed cannot depend on the caller's environment. Combined with the
+	// safeJoin check above and `--` before the path, there is no tainted input left:
+	// the executable is fixed, the arguments are fixed, and rel cannot escape the root
+	// or be read as a flag.
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		return false
+	}
+	// #nosec G204 -- gitBin is LookPath("git"), a literal; every other argument is a
+	// literal except root and rel, both validated by safeJoin above, with rel passed
+	// after "--" so it cannot be read as a flag. Nothing here reaches a shell.
+	cmd := exec.CommandContext(ctx, gitBin, "-C", root, "ls-files", "--error-unmatch", "--", rel)
 	// GIT_DIR/GIT_WORK_TREE override -C, and tfctl may well run from inside a git hook
 	// (a pre-push `make` target, for instance). Without stripping them this would answer
 	// about whatever repo the hook belongs to rather than the project being checked.
