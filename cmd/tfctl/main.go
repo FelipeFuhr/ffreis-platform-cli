@@ -46,6 +46,10 @@ type globals struct {
 	verify    bool
 	targets   []string
 
+	// asPlatform bypasses the project role entirely and operates with the ambient
+	// (platform) credentials. See cmd/tfctl/platform.go for why it exists.
+	asPlatform bool
+
 	// Seams. Nil means the real AWS/terraform path; a test supplies fakes so the happy
 	// path is exercised without credentials or a terraform binary. Unexported, so no
 	// caller outside this package can redirect where a command actually goes.
@@ -55,6 +59,7 @@ type globals struct {
 	runPlan      func(context.Context, tfaction.PlanOptions) (tfaction.PlanResult, error)
 	runApply     func(context.Context, tfaction.ApplyOptions) (tfaction.ApplyResult, error)
 	roleExistsFn func(context.Context, sdkaws.Config, string) (bool, error)
+	ambientFn    func(context.Context, sdkaws.Config) (auth.RawCreds, error)
 }
 
 func (g *globals) cfgLoader() func(context.Context, string, string) (sdkaws.Config, error) {
@@ -136,6 +141,9 @@ func newRoot(g *globals) *cobra.Command {
 	pf.StringVar(&g.profile, "profile", os.Getenv("AWS_PROFILE"), "AWS profile to authenticate with")
 	pf.StringVar(&g.accountID, "account-id", os.Getenv("AWS_ACCOUNT_ID"), "AWS account holding the deployer role")
 	pf.StringVar(&g.region, "region", envOr("AWS_REGION", "us-east-1"), "AWS region")
+	pf.BoolVar(&g.asPlatform, platformOverrideFlag, false,
+		"operate this stack with the ambient platform credentials instead of the project's "+
+			"deployer role — for repairing a project that cannot assume its own role")
 
 	root.AddCommand(
 		whoamiCmd(g),
@@ -322,7 +330,9 @@ func prepare(ctx context.Context, g *globals, purpose string) (project.Project, 
 	if env.Region != "" {
 		region = env.Region
 	}
-	if g.accountID == "" {
+	// Not required under --as-platform: no project role ARN is constructed on that path,
+	// and demanding the account id would put an avoidable obstacle in front of a rescue.
+	if g.accountID == "" && !g.asPlatform {
 		return project.Project{}, auth.RawCreds{}, errors.New(
 			"--account-id (or AWS_ACCOUNT_ID) is required to build this project's deployer role ARN")
 	}
@@ -334,6 +344,21 @@ func prepare(ctx context.Context, g *globals, purpose string) (project.Project, 
 	if err != nil {
 		return project.Project{}, auth.RawCreds{}, err
 	}
+	if g.asPlatform {
+		if err := platformOverrideAllowed(callerARN, inCI()); err != nil {
+			return project.Project{}, auth.RawCreds{}, err
+		}
+		creds, err := g.ambient()(ctx, cfg)
+		if err != nil {
+			return project.Project{}, auth.RawCreds{}, err
+		}
+		if creds.Region == "" {
+			creds.Region = region
+		}
+		announcePlatformOverride(os.Stderr, p, g.env, purpose, callerARN, roleName)
+		return p, creds, nil
+	}
+
 	// Purpose is in the session name so CloudTrail distinguishes a plan from an apply.
 	session := fmt.Sprintf("tfctl-%s-%s-%s", p.Slug, g.env, purpose)
 	creds, err := g.assumer()(ctx, cfg, callerARN,
