@@ -1,9 +1,16 @@
 BASH_SHELL := /usr/bin/env bash
 SHELL := $(BASH_SHELL)
 
-BINARY     := platform-cli
+# The repo shipped as a library only, so BINARY named a cmd/ package that never
+# existed and `make build` silently printed "skipping build" forever. tfctl is the
+# real binary: one project-scoped Terraform CLI for the whole fleet.
+BINARY     := tfctl
 BUILD_DIR  := ./bin
-MODULE     := github.com/ffreis/platform-cli
+# Must match go.mod exactly or every -X injection silently no-ops. It did not: the
+# module is github.com/FelipeFuhr/ffreis-platform-cli, so `version` printed
+# "dev (commit=none built=unknown)" regardless of the ldflags. Invisible while the
+# repo had no binary to run.
+MODULE     := github.com/FelipeFuhr/ffreis-platform-cli
 CMD_PKG    := ./cmd/$(BINARY)
 CMD_DIR    := cmd/$(BINARY)
 GO_VERSION := $(shell sed -n 's/^go //p' go.mod | head -n1)
@@ -33,9 +40,9 @@ GOVULNCHECK         ?= $(LOCAL_GOVULNCHECK)
 GIT_COMMIT  := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 GIT_TAG     := $(shell git describe --tags --exact-match 2>/dev/null || echo "dev")
 BUILD_TIME  := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
-LDFLAGS     := -ldflags "-X $(MODULE)/cmd.version=$(GIT_TAG) \
-                          -X $(MODULE)/cmd.commit=$(GIT_COMMIT) \
-                          -X $(MODULE)/cmd.buildTime=$(BUILD_TIME)"
+LDFLAGS     := -ldflags "-X main.version=$(GIT_TAG) \
+                          -X main.commit=$(GIT_COMMIT) \
+                          -X main.buildTime=$(BUILD_TIME)"
 
 .PHONY: all build build-all clean test test-verbose test-integration test-integration-verbose test-race fmt fmt-check lint tidy \
 		validate plan mutation fuzz \
