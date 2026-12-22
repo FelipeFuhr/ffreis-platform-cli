@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -308,5 +309,108 @@ cost_centers:
 	_, err = p.RoleFor("dev", "apply", false)
 	if err == nil || !strings.Contains(err.Error(), "unresolved") {
 		t.Fatalf("err = %v, want an unresolved-name complaint", err)
+	}
+}
+
+func TestValidateRejectsEveryIncompleteDescriptor(t *testing.T) {
+	// Validate is the last line of defence before a command acts on a half-written
+	// descriptor, so each branch needs a case — a missing slug, stack or environments
+	// list all mean "do not operate this".
+	base := map[string]string{
+		"project":      "project: p\n",
+		"stack":        "stack: infra\n",
+		"environments": "environments:\n  prod:\n    state_bucket: b\n    state_key: p/prod/x\n    lock_table: l\n    region: r\n",
+		"roles":        "roles:\n  prod:\n    apply: p-apply\n",
+		"cost":         "cost_centers:\n  - p\n",
+	}
+	// `roles:` also declares environments, so the no-environments case must drop both —
+	// a descriptor naming a role for an env has, correctly, declared that env.
+	for drop, want := range map[string]string{
+		"project":            "slug",
+		"stack":              "stack",
+		"environments,roles": "environments",
+	} {
+		var body string
+		dropped := strings.Split(drop, ",")
+		for k, v := range base {
+			if !slices.Contains(dropped, k) {
+				body += v
+			}
+		}
+		_, err := project.Load(writeProject(t, body, "infra"))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("dropping %q: err = %v, want mention of %q", drop, err, want)
+		}
+	}
+}
+
+func TestRoleForRejectsAnUnknownPurpose(t *testing.T) {
+	p, err := project.Load(writeProject(t, petlook, "infra"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.RoleFor("prod", "nuke", false); err == nil ||
+		!strings.Contains(err.Error(), "purpose") {
+		t.Fatalf("err = %v, want an unknown-purpose complaint", err)
+	}
+}
+
+func TestRoleForOnAnUndeclaredEnvironment(t *testing.T) {
+	p, err := project.Load(writeProject(t, petlook, "infra"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.RoleFor("staging", "apply", false); err == nil ||
+		!strings.Contains(err.Error(), "not declared") {
+		t.Fatalf("err = %v, want an undeclared-environment complaint", err)
+	}
+}
+
+func TestRoleForFallsBackToTheOnlyVariantThatExists(t *testing.T) {
+	// A repo with only an OIDC role cannot be operated by a human, and one with only a
+	// human role cannot be operated by CI. Using whichever exists — and letting the
+	// caller see which — beats failing when a usable role is right there.
+	body := strings.Replace(petlook, `  prod:
+    plan: petlook-terraform-plan-prod
+    apply: petlook-terraform-apply-prod
+`, `  prod:
+    apply_oidc: petlook-prod-terraform-apply-oidc
+`, 1)
+	p, err := project.Load(writeProject(t, body, "infra"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := p.RoleFor("prod", "apply", false) // local, but only the OIDC one exists
+	if err != nil || got != "petlook-prod-terraform-apply-oidc" {
+		t.Fatalf("RoleFor local = %q, %v; want the OIDC role as the only option", got, err)
+	}
+}
+
+func TestFindStopsAtTheFilesystemRoot(t *testing.T) {
+	// Walking up must terminate rather than loop at "/".
+	if _, err := project.Find("/"); !errors.Is(err, project.ErrNotFound) {
+		t.Fatalf("Find(/) = %v, want ErrNotFound", err)
+	}
+}
+
+func TestLoadIgnoresCommentsAndBlankLines(t *testing.T) {
+	body := "# a comment\n\n" + petlook + "\n# trailing comment\n"
+	p, err := project.Load(writeProject(t, body, "infra"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Slug != "petlook" {
+		t.Fatalf("slug = %q", p.Slug)
+	}
+}
+
+func TestStackDirJoinsTheRepoRoot(t *testing.T) {
+	root := writeProject(t, petlook, "infra")
+	p, err := project.Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.StackDir() != filepath.Join(root, "infra") {
+		t.Fatalf("StackDir = %q", p.StackDir())
 	}
 }

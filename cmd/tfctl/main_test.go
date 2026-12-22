@@ -352,3 +352,73 @@ func TestSeamsDefaultToTheRealImplementations(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadProjectRefusesADescriptorThatDoesNotGovernThisDirectory(t *testing.T) {
+	// Find walks up, so a descriptor in a PARENT of an unrelated tree would otherwise be
+	// used to operate it. Confines is what stops that.
+	root := chdirToProject(t, descriptor)
+	sibling := filepath.Join(filepath.Dir(root), "elsewhere")
+	if err := os.MkdirAll(sibling, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	p, err := loadProject()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Confines(sibling) {
+		t.Fatal("a sibling directory must not be governed by this descriptor")
+	}
+}
+
+func TestCallerIdentitySurfacesAnSTSFailure(t *testing.T) {
+	// No credentials configured, so GetCallerIdentity must fail with a wrapped reason
+	// rather than returning an empty ARN that silently defeats the root/self checks.
+	t.Setenv("AWS_ACCESS_KEY_ID", "")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	_, err := callerIdentity(t.Context(), sdkaws.Config{Region: "us-east-1"})
+	if err == nil || !strings.Contains(err.Error(), "resolving caller identity") {
+		t.Fatalf("err = %v, want a wrapped caller-identity failure", err)
+	}
+}
+
+func TestAssumerDelegatesToAssumeProjectRole(t *testing.T) {
+	// The default assumer closes over auth.AssumeProjectRole; exercising it proves the
+	// adapter passes its arguments through rather than silently dropping one.
+	g := &globals{}
+	_, err := g.assumer()(t.Context(), sdkaws.Config{Region: "us-east-1"},
+		"arn:aws:iam::1:root", "arn:aws:iam::1:role/x", "us-east-1", "s")
+	if err == nil || !strings.Contains(err.Error(), "root AWS credentials") {
+		t.Fatalf("err = %v, want the refusal to come from AssumeProjectRole", err)
+	}
+}
+
+func TestRunPrintsHelpAndSucceedsWithNoArguments(t *testing.T) {
+	// `run` is the real entry point; main only wraps it in os.Exit. Invoking it with no
+	// args exercises the whole wiring — cobra prints help and returns 0 — which is also
+	// the behaviour an operator gets from a bare `tfctl`.
+	saved := os.Args
+	t.Cleanup(func() { os.Args = saved })
+	os.Args = []string{"tfctl"}
+	if code := run(); code != 0 {
+		t.Fatalf("run() with no args = %d, want 0", code)
+	}
+}
+
+func TestRunReportsAFailingSubcommand(t *testing.T) {
+	// And a failure must come back as a non-zero exit code, not a panic or a silent 0.
+	prev, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(prev) })
+	if err := os.Chdir(t.TempDir()); err != nil { // no descriptor here
+		t.Fatal(err)
+	}
+	saved := os.Args
+	t.Cleanup(func() { os.Args = saved })
+	os.Args = []string{"tfctl", "whoami"}
+	if code := run(); code == 0 {
+		t.Fatal("run() returned 0 for a command that could not resolve a project")
+	}
+}

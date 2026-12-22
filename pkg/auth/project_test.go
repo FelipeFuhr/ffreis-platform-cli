@@ -150,3 +150,28 @@ func TestRoleNameOfStripsThePath(t *testing.T) {
 		}
 	}
 }
+
+func TestAssumeProjectRoleReportsACredentialRetrievalFailure(t *testing.T) {
+	// The already-holds-this-role short circuit still has to read the ambient
+	// credentials; if that read fails the caller must hear why rather than get empty
+	// creds that fail later inside terraform.
+	cfg := sdkaws.Config{Region: testRegion, Credentials: failingCredentialsProvider{}}
+	caller := "arn:aws:sts::123456789012:assumed-role/petlook-terraform-apply-prod/s"
+	_, _, err := AssumeProjectRole(context.Background(), cfg, caller, projectRoleARN,
+		testRegion, testSessionName, assumeOK())
+	if err == nil || !strings.Contains(err.Error(), "retrieving current credentials") {
+		t.Fatalf("err = %v, want a credential-retrieval failure", err)
+	}
+}
+
+func TestAssumeProjectRoleDefaultsItsSTSClient(t *testing.T) {
+	// A nil factory must fall through to the real client rather than panic — production
+	// passes nil.
+	_, _, err := AssumeProjectRole(context.Background(), staticCfg(),
+		"arn:aws:iam::123456789012:root", projectRoleARN, testRegion, testSessionName, nil)
+	// Root is refused before any client is built, which is enough to prove the nil
+	// factory did not panic on the way in.
+	if err == nil || !strings.Contains(err.Error(), "root AWS credentials") {
+		t.Fatalf("err = %v, want the root refusal", err)
+	}
+}
