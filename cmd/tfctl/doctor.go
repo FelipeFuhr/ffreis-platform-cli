@@ -133,8 +133,7 @@ func repoChecks(p project.Project) []check {
 	// Stock Terraform boilerplate ignores every *.tfvars on the assumption they hold
 	// secrets. This fleet commits a non-secret one per env, so the blanket pattern
 	// silently drops the file that carries the project's own variable values.
-	if gi, err := os.ReadFile(filepath.Join(p.Root, ".gitignore")); err == nil {
-		body := string(gi)
+	if body := readUnder(p.Root, ".gitignore"); body != "" {
 		blanket := regexp.MustCompile(`(?m)^\s*\*\.tfvars(\.json)?\s*$`).MatchString(body)
 		exception := regexp.MustCompile(`(?m)^\s*!.*tfvars`).MatchString(body)
 		if blanket && !exception {
@@ -187,11 +186,11 @@ func secretShadowCheck(p project.Project) []check {
 // its Terraform root — the generic template defaults to `infra`, and the `stack/` repos
 // inherited it, so Sonar analysed nothing.
 func sonarRootCheck(p project.Project) []check {
-	raw, err := os.ReadFile(filepath.Join(p.Root, "sonar-project.properties"))
-	if err != nil {
+	raw := readUnder(p.Root, "sonar-project.properties")
+	if raw == "" {
 		return nil
 	}
-	m := regexp.MustCompile(`(?m)^\s*sonar\.sources\s*=\s*(\S+)`).FindStringSubmatch(string(raw))
+	m := regexp.MustCompile(`(?m)^\s*sonar\.sources\s*=\s*(\S+)`).FindStringSubmatch(raw)
 	if m == nil {
 		return nil
 	}
@@ -231,7 +230,14 @@ func fileExists(path string) bool {
 // gitTracked reports whether git has the path in its index. A gitignored-but-present
 // file is the failure mode this exists to catch.
 func gitTracked(ctx context.Context, root, rel string) bool {
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "--error-unmatch", rel)
+	// Refuse before invoking git at all if the path is not provably inside the project.
+	if _, err := safeJoin(root, rel); err != nil {
+		return false
+	}
+	// #nosec G204 -- the executable is the literal "git"; root and rel were validated by
+	// safeJoin on the line above, and rel is passed after "--" so it cannot be read as a
+	// flag. No part of this comes from a shell.
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "--error-unmatch", "--", rel)
 	// GIT_DIR/GIT_WORK_TREE override -C, and tfctl may well run from inside a git hook
 	// (a pre-push `make` target, for instance). Without stripping them this would answer
 	// about whatever repo the hook belongs to rather than the project being checked.
@@ -241,11 +247,7 @@ func gitTracked(ctx context.Context, root, rel string) bool {
 }
 
 func readWorkflow(p project.Project, name string) string {
-	raw, err := os.ReadFile(filepath.Join(p.Root, ".github", "workflows", name)) //nolint:gosec // path derived from the descriptor, not user input
-	if err != nil {
-		return ""
-	}
-	return string(raw)
+	return readUnder(p.Root, filepath.Join(".github", "workflows", name))
 }
 
 func declaredEnvironments(body string) map[string]bool {

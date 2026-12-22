@@ -304,3 +304,48 @@ func mustLoad(t *testing.T) project.Project {
 	}
 	return p
 }
+
+func TestSafeJoinRefusesTraversal(t *testing.T) {
+	root := t.TempDir()
+	for _, bad := range []string{"../outside", "a/../../outside", "../../etc/passwd"} {
+		if _, err := safeJoin(root, bad); err == nil {
+			t.Fatalf("safeJoin(%q) should refuse to escape the root", bad)
+		}
+	}
+	for _, good := range []string{"envs/prod/terraform.tfvars", "a/b/../c", "."} {
+		got, err := safeJoin(root, good)
+		if err != nil {
+			t.Fatalf("safeJoin(%q): %v", good, err)
+		}
+		if !strings.HasPrefix(got, root) {
+			t.Fatalf("safeJoin(%q) = %q, which is outside %q", good, got, root)
+		}
+	}
+}
+
+func TestReadUnderRefusesToReadOutsideTheRoot(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(filepath.Dir(root), "secret.txt")
+	if err := os.WriteFile(outside, []byte("do not read me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(outside) })
+	if got := readUnder(root, "../secret.txt"); got != "" {
+		t.Fatalf("readUnder escaped the root and returned %q", got)
+	}
+	write(t, root, "inside.txt", "fine")
+	if got := readUnder(root, "inside.txt"); got != "fine" {
+		t.Fatalf("readUnder(inside) = %q, want the contents", got)
+	}
+	if got := readUnder(root, "absent.txt"); got != "" {
+		t.Fatalf("an absent file should read as empty, got %q", got)
+	}
+}
+
+func TestGitTrackedRefusesAPathOutsideTheProject(t *testing.T) {
+	root := t.TempDir()
+	gitInit(t, root, false)
+	if gitTracked(t.Context(), root, "../../etc/passwd") {
+		t.Fatal("gitTracked must refuse a path outside the project")
+	}
+}

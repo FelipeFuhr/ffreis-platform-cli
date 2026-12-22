@@ -20,8 +20,8 @@ import (
 // init time. That file is the only local record of WHICH backend the directory is wired
 // to, which is what makes the staleness below detectable.
 func backendStateKey(stackDir string) string {
-	raw, err := os.ReadFile(filepath.Join(stackDir, ".terraform", "terraform.tfstate")) //nolint:gosec // path derived from the descriptor
-	if err != nil {
+	raw := readUnder(stackDir, filepath.Join(".terraform", "terraform.tfstate"))
+	if raw == "" {
 		return ""
 	}
 	var doc struct {
@@ -29,7 +29,7 @@ func backendStateKey(stackDir string) string {
 			Config map[string]any `json:"config"`
 		} `json:"backend"`
 	}
-	if json.Unmarshal(raw, &doc) != nil {
+	if json.Unmarshal([]byte(raw), &doc) != nil {
 		return ""
 	}
 	key, _ := doc.Backend.Config["key"].(string)
