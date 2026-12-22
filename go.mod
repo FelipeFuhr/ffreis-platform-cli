@@ -6,7 +6,7 @@ go 1.26.0
 // `make ensure-govulncheck` installs) itself requires go >= 1.26.0 to build,
 // so govulncheck couldn't even run on the prior go1.25.13 toolchain -- the
 // quality-gates job failed before reporting any actual vulnerability status.
-toolchain go1.26.9
+toolchain go1.26.12
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.41.7
