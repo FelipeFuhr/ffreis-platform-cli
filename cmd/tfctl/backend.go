@@ -49,10 +49,10 @@ func backendStateKey(stackDir string) string {
 // one this environment declares and reconfigure when they differ.
 func ensureInitForEnv(p project.Project, env project.Env) func(context.Context, string, string, string, auth.RawCreds) error {
 	return func(ctx context.Context, stackPath, root, envName string, creds auth.RawCreds) error {
-		switch have := backendStateKey(stackPath); have {
-		case "":
+		switch have := backendStateKey(stackPath); initAction(have, env.StateKey) {
+		case initFresh:
 			return tfexec.EnsureInit(ctx, stackPath, root, envName, creds)
-		case env.StateKey:
+		case initSkip:
 			return nil // already wired to this environment
 		default:
 			fmt.Fprintf(os.Stderr,
@@ -85,4 +85,27 @@ func targetArgs(targets []string) []string {
 		}
 	}
 	return out
+}
+
+// The three things tfctl can do about a stack's backend, as a pure decision so it can be
+// tested without a terraform binary. The decision is the whole point of this file — the
+// shared tfexec.EnsureInit skips init whenever `.terraform/` merely exists, regardless of
+// which backend it points at, which is what forced a manual `init -reconfigure`.
+type initDecision int
+
+const (
+	initFresh       initDecision = iota // nothing initialised yet
+	initSkip                            // already wired to this environment
+	initReconfigure                     // wired to a DIFFERENT environment
+)
+
+func initAction(recordedKey, wantKey string) initDecision {
+	switch recordedKey {
+	case "":
+		return initFresh
+	case wantKey:
+		return initSkip
+	default:
+		return initReconfigure
+	}
 }

@@ -417,3 +417,43 @@ func TestVerifySurfacesAnUndeterminableExistence(t *testing.T) {
 		t.Fatalf("an unreadable existence check must say so, not guess:\n%s", out.String())
 	}
 }
+
+func TestInitActionDecidesFromTheRecordedBackend(t *testing.T) {
+	// This decision is why the manual `terraform init -reconfigure` is gone. The shared
+	// tfexec.EnsureInit skips init whenever .terraform/ merely EXISTS, ignoring which
+	// backend it points at, so a stack warmed against another environment silently kept
+	// the wrong state.
+	for _, c := range []struct {
+		name, recorded, want string
+		expect               initDecision
+	}{
+		{"uninitialised", "", "petlook/prod/terraform.tfstate", initFresh},
+		{"already this env", "petlook/prod/terraform.tfstate", "petlook/prod/terraform.tfstate", initSkip},
+		{"wired to another env", "petlook/dev/terraform.tfstate", "petlook/prod/terraform.tfstate", initReconfigure},
+		{"wired to another project", "flemming/prod/terraform.tfstate", "petlook/prod/terraform.tfstate", initReconfigure},
+	} {
+		if got := initAction(c.recorded, c.want); got != c.expect {
+			t.Fatalf("%s: initAction(%q,%q) = %v, want %v", c.name, c.recorded, c.want, got, c.expect)
+		}
+	}
+}
+
+func TestRoleExistsFallsBackToTheRealImplementation(t *testing.T) {
+	// A nil seam must resolve to the real iam:GetRole path, not nil — production passes
+	// no stub, and a nil here would panic mid-verify.
+	if (&globals{}).roleExists() == nil {
+		t.Fatal("roleExists() returned nil for an uninjected globals")
+	}
+}
+
+func TestFirstNonEmptyPrefersTheEarliestValue(t *testing.T) {
+	if got := firstNonEmpty("", "", "third"); got != "third" {
+		t.Fatalf("firstNonEmpty = %q", got)
+	}
+	if got := firstNonEmpty("first", "second"); got != "first" {
+		t.Fatalf("firstNonEmpty = %q", got)
+	}
+	if got := firstNonEmpty("", ""); got != "" {
+		t.Fatalf("firstNonEmpty = %q, want empty", got)
+	}
+}
