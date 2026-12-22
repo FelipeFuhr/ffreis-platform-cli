@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +12,7 @@ import (
 	"testing"
 
 	sdkaws "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 
 	"github.com/FelipeFuhr/ffreis-platform-cli/pkg/auth"
 	"github.com/FelipeFuhr/ffreis-platform-cli/pkg/project"
@@ -351,5 +354,263 @@ func TestGitTrackedRefusesAPathOutsideTheProject(t *testing.T) {
 	gitInit(t, root, false)
 	if gitTracked(t.Context(), root, "../../etc/passwd") {
 		t.Fatal("gitTracked must refuse a path outside the project")
+	}
+}
+
+func TestVerifyDistinguishesAbsentFromUntrusted(t *testing.T) {
+	// AWS returns AccessDenied for an ABSENT role and an UNTRUSTED one alike — it does
+	// not leak existence. Inferring "exists" from AccessDenied asserted a fact never
+	// checked and reported website-infra's two non-existent dev roles as present.
+	// Existence is measured with iam:GetRole; the two states must read differently.
+	root := chdirToProject(t, strings.Replace(descriptor,
+		"    apply: petlook-terraform-apply-prod\n",
+		"    apply: petlook-terraform-apply-prod\n    apply_oidc: petlook-prod-apply-oidc\n", 1))
+	write(t, root, "envs/prod/terraform.tfvars", "x = 1\n")
+	gitInit(t, root, true)
+
+	g := &globals{accountID: "123456789012", region: "us-east-1"}
+	(&fakeAWS{}).install(g)
+	g.assumeRole = func(_ context.Context, _ sdkaws.Config, _, roleARN, _, _ string) (auth.RawCreds, error) {
+		return auth.RawCreds{}, errors.New("operation error STS: AssumeRole, api error " +
+			"AccessDenied: not authorized to perform: sts:AssumeRole on resource: " + roleARN)
+	}
+	// Only the non-oidc role exists.
+	g.roleExistsFn = func(_ context.Context, _ sdkaws.Config, name string) (bool, error) {
+		return !strings.HasSuffix(name, "-oidc"), nil
+	}
+	cmd := whoamiCmd(g)
+	var out strings.Builder
+	cmd.SetOut(&out)
+	if err := verifyAssumable(cmd, g, mustLoad(t)); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "DOES NOT EXIST") {
+		t.Fatalf("an absent role must say so:\n%s", got)
+	}
+	if !strings.Contains(got, "not assumable by") {
+		t.Fatalf("an existing-but-untrusted role must read as healthy:\n%s", got)
+	}
+	if strings.Contains(got, "petlook-terraform-apply-prod — DOES NOT EXIST") {
+		t.Fatalf("an existing role must not be reported absent:\n%s", got)
+	}
+}
+
+func TestVerifySurfacesAnUndeterminableExistence(t *testing.T) {
+	root := chdirToProject(t, descriptor)
+	write(t, root, "envs/prod/terraform.tfvars", "x = 1\n")
+	gitInit(t, root, true)
+	g := &globals{accountID: "123456789012", region: "us-east-1"}
+	(&fakeAWS{}).install(g)
+	// Existence is only consulted when the assume FAILS — a successful assume proves the
+	// role exists, so that path short-circuits by design.
+	g.assumeRole = func(context.Context, sdkaws.Config, string, string, string, string) (auth.RawCreds, error) {
+		return auth.RawCreds{}, errors.New("api error AccessDenied: sts:AssumeRole")
+	}
+	g.roleExistsFn = func(context.Context, sdkaws.Config, string) (bool, error) {
+		return false, errors.New("iam:GetRole denied")
+	}
+	cmd := whoamiCmd(g)
+	var out strings.Builder
+	cmd.SetOut(&out)
+	if err := verifyAssumable(cmd, g, mustLoad(t)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "cannot determine existence") {
+		t.Fatalf("an unreadable existence check must say so, not guess:\n%s", out.String())
+	}
+}
+
+func TestInitActionDecidesFromTheRecordedBackend(t *testing.T) {
+	// This decision is why the manual `terraform init -reconfigure` is gone. The shared
+	// tfexec.EnsureInit skips init whenever .terraform/ merely EXISTS, ignoring which
+	// backend it points at, so a stack warmed against another environment silently kept
+	// the wrong state.
+	for _, c := range []struct {
+		name, recorded, want string
+		expect               initDecision
+	}{
+		{"uninitialised", "", "petlook/prod/terraform.tfstate", initFresh},
+		{"already this env", "petlook/prod/terraform.tfstate", "petlook/prod/terraform.tfstate", initSkip},
+		{"wired to another env", "petlook/dev/terraform.tfstate", "petlook/prod/terraform.tfstate", initReconfigure},
+		{"wired to another project", "flemming/prod/terraform.tfstate", "petlook/prod/terraform.tfstate", initReconfigure},
+	} {
+		if got := initAction(c.recorded, c.want); got != c.expect {
+			t.Fatalf("%s: initAction(%q,%q) = %v, want %v", c.name, c.recorded, c.want, got, c.expect)
+		}
+	}
+}
+
+func TestRoleExistsFallsBackToTheRealImplementation(t *testing.T) {
+	// A nil seam must resolve to the real iam:GetRole path, not nil — production passes
+	// no stub, and a nil here would panic mid-verify.
+	if (&globals{}).roleExists() == nil {
+		t.Fatal("roleExists() returned nil for an uninjected globals")
+	}
+}
+
+func TestFirstNonEmptyPrefersTheEarliestValue(t *testing.T) {
+	if got := firstNonEmpty("", "", "third"); got != "third" {
+		t.Fatalf("firstNonEmpty = %q", got)
+	}
+	if got := firstNonEmpty("first", "second"); got != "first" {
+		t.Fatalf("firstNonEmpty = %q", got)
+	}
+	if got := firstNonEmpty("", ""); got != "" {
+		t.Fatalf("firstNonEmpty = %q, want empty", got)
+	}
+}
+
+// fakeTerraform puts a no-op `terraform` first on PATH and returns the marker file it
+// touches when invoked, so a test can assert the binary was actually reached rather than
+// inferring it from a nil error (a skipped init also returns nil).
+func fakeTerraform(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "invoked")
+	script := "#!/bin/sh\necho ran >> " + marker + "\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "terraform"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write stub: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return marker
+}
+
+// writeBackendState records `key` as the backend this stack directory is wired to, the
+// same way `terraform init` does.
+func writeBackendState(t *testing.T, stack, key string) {
+	t.Helper()
+	dir := filepath.Join(stack, ".terraform")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir .terraform: %v", err)
+	}
+	body := `{"backend":{"config":{"key":"` + key + `"}}}`
+	if err := os.WriteFile(filepath.Join(dir, "terraform.tfstate"), []byte(body), 0o600); err != nil {
+		t.Fatalf("write tfstate: %v", err)
+	}
+}
+
+func TestEnsureInitForEnvSkipsOnlyWhenAlreadyWiredToThisEnvironment(t *testing.T) {
+	p := project.Project{Slug: "petlook", Stack: "infra"}
+	env := project.Env{StateKey: "petlook/dev/terraform.tfstate"}
+
+	t.Run("already wired to this environment runs no terraform", func(t *testing.T) {
+		marker := fakeTerraform(t)
+		stack := t.TempDir()
+		writeBackendState(t, stack, env.StateKey)
+
+		if err := ensureInitForEnv(p, env)(context.Background(), stack, stack, "dev", auth.RawCreds{}); err != nil {
+			t.Fatalf("skip path returned an error: %v", err)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatal("terraform was invoked for a stack already wired to this environment")
+		}
+	})
+
+	t.Run("uninitialised stack initialises", func(t *testing.T) {
+		marker := fakeTerraform(t)
+		stack := t.TempDir()
+
+		if err := ensureInitForEnv(p, env)(context.Background(), stack, stack, "dev", auth.RawCreds{}); err != nil {
+			t.Fatalf("fresh path returned an error: %v", err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("terraform was never invoked for an uninitialised stack: %v", err)
+		}
+	})
+}
+
+func TestShortPrincipalTrimsAnAssumedRoleArnToItsRoleName(t *testing.T) {
+	for _, tc := range []struct {
+		name, arn, want string
+	}{
+		{
+			name: "assumed-role arn with a session name",
+			arn:  "arn:aws:sts::331258178424:assumed-role/platform-admin/felipe",
+			want: "platform-admin",
+		},
+		{
+			name: "assumed-role arn with no session segment",
+			arn:  "arn:aws:sts::331258178424:assumed-role/platform-admin",
+			want: "platform-admin",
+		},
+		{
+			name: "a plain user arn is left alone",
+			arn:  "arn:aws:iam::331258178424:user/felipe",
+			want: "arn:aws:iam::331258178424:user/felipe",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shortPrincipal(tc.arn); got != tc.want {
+				t.Fatalf("shortPrincipal(%q) = %q, want %q", tc.arn, got, tc.want)
+			}
+		})
+	}
+}
+
+// stubIAM returns an aws.Config whose HTTP client answers every IAM call with the given
+// status and body, so the real iam:GetRole path runs without credentials or network.
+func stubIAM(status int, body string) sdkaws.Config {
+	return sdkaws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider("AKIAEXAMPLE", "secret", ""),
+		HTTPClient: stubHTTP(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{"Content-Type": []string{"text/xml"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		}),
+		RetryMaxAttempts: 1,
+	}
+}
+
+type stubHTTP func(*http.Request) (*http.Response, error)
+
+func (f stubHTTP) Do(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRoleExistsMeasuresPresenceRatherThanAssumability(t *testing.T) {
+	const notFound = `<ErrorResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/">` +
+		`<Error><Type>Sender</Type><Code>NoSuchEntity</Code>` +
+		`<Message>The role with name nope cannot be found.</Message></Error></ErrorResponse>`
+	const denied = `<ErrorResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/">` +
+		`<Error><Type>Sender</Type><Code>AccessDenied</Code>` +
+		`<Message>not authorized to perform: iam:GetRole</Message></Error></ErrorResponse>`
+	const found = `<GetRoleResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetRoleResult>` +
+		`<Role><Path>/platform/</Path><RoleName>petlook-dev-terraform-plan</RoleName>` +
+		`<RoleId>AROAEXAMPLE</RoleId><CreateDate>2026-01-01T00:00:00Z</CreateDate>` +
+		`<Arn>arn:aws:iam::331258178424:role/petlook-dev-terraform-plan</Arn>` +
+		`</Role></GetRoleResult></GetRoleResponse>`
+
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    string
+		want    bool
+		wantErr bool
+	}{
+		{name: "the role is present", status: 200, body: found, want: true},
+		{name: "NoSuchEntity means absent, not an error", status: 404, body: notFound, want: false},
+		{
+			name:    "AccessDenied is surfaced, never reported as absent",
+			status:  403,
+			body:    denied,
+			want:    false,
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &globals{}
+			got, err := g.roleExists()(context.Background(), stubIAM(tc.status, tc.body), "petlook-dev-terraform-plan")
+			if tc.wantErr && err == nil {
+				t.Fatal("expected the IAM error to be surfaced, got nil — an unreadable role would be reported as absent")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("roleExists = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
