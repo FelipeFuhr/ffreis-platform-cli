@@ -353,3 +353,67 @@ func TestGitTrackedRefusesAPathOutsideTheProject(t *testing.T) {
 		t.Fatal("gitTracked must refuse a path outside the project")
 	}
 }
+
+func TestVerifyDistinguishesAbsentFromUntrusted(t *testing.T) {
+	// AWS returns AccessDenied for an ABSENT role and an UNTRUSTED one alike — it does
+	// not leak existence. Inferring "exists" from AccessDenied asserted a fact never
+	// checked and reported website-infra's two non-existent dev roles as present.
+	// Existence is measured with iam:GetRole; the two states must read differently.
+	root := chdirToProject(t, strings.Replace(descriptor,
+		"    apply: petlook-terraform-apply-prod\n",
+		"    apply: petlook-terraform-apply-prod\n    apply_oidc: petlook-prod-apply-oidc\n", 1))
+	write(t, root, "envs/prod/terraform.tfvars", "x = 1\n")
+	gitInit(t, root, true)
+
+	g := &globals{accountID: "123456789012", region: "us-east-1"}
+	(&fakeAWS{}).install(g)
+	g.assumeRole = func(_ context.Context, _ sdkaws.Config, _, roleARN, _, _ string) (auth.RawCreds, error) {
+		return auth.RawCreds{}, errors.New("operation error STS: AssumeRole, api error " +
+			"AccessDenied: not authorized to perform: sts:AssumeRole on resource: " + roleARN)
+	}
+	// Only the non-oidc role exists.
+	g.roleExistsFn = func(_ context.Context, _ sdkaws.Config, name string) (bool, error) {
+		return !strings.HasSuffix(name, "-oidc"), nil
+	}
+	cmd := whoamiCmd(g)
+	var out strings.Builder
+	cmd.SetOut(&out)
+	if err := verifyAssumable(cmd, g, mustLoad(t)); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "DOES NOT EXIST") {
+		t.Fatalf("an absent role must say so:\n%s", got)
+	}
+	if !strings.Contains(got, "not assumable by") {
+		t.Fatalf("an existing-but-untrusted role must read as healthy:\n%s", got)
+	}
+	if strings.Contains(got, "petlook-terraform-apply-prod — DOES NOT EXIST") {
+		t.Fatalf("an existing role must not be reported absent:\n%s", got)
+	}
+}
+
+func TestVerifySurfacesAnUndeterminableExistence(t *testing.T) {
+	root := chdirToProject(t, descriptor)
+	write(t, root, "envs/prod/terraform.tfvars", "x = 1\n")
+	gitInit(t, root, true)
+	g := &globals{accountID: "123456789012", region: "us-east-1"}
+	(&fakeAWS{}).install(g)
+	// Existence is only consulted when the assume FAILS — a successful assume proves the
+	// role exists, so that path short-circuits by design.
+	g.assumeRole = func(context.Context, sdkaws.Config, string, string, string, string) (auth.RawCreds, error) {
+		return auth.RawCreds{}, errors.New("api error AccessDenied: sts:AssumeRole")
+	}
+	g.roleExistsFn = func(context.Context, sdkaws.Config, string) (bool, error) {
+		return false, errors.New("iam:GetRole denied")
+	}
+	cmd := whoamiCmd(g)
+	var out strings.Builder
+	cmd.SetOut(&out)
+	if err := verifyAssumable(cmd, g, mustLoad(t)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "cannot determine existence") {
+		t.Fatalf("an unreadable existence check must say so, not guess:\n%s", out.String())
+	}
+}

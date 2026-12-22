@@ -277,6 +277,12 @@ func (f *fakeAWS) install(g *globals) {
 		f.applyCreds = o.Creds
 		return tfaction.ApplyResult{ExitCode: 0}, nil
 	}
+	// Default: every role exists. A test that cares about absence overrides this. Without
+	// a default the real iam:GetRole runs against a fake config and every verify test
+	// reports "cannot determine existence" instead of exercising its actual assertion.
+	g.roleExistsFn = func(context.Context, sdkaws.Config, string) (bool, error) {
+		return true, nil
+	}
 }
 
 func TestPlanAssumesThePlanRoleAndOperatesThisStack(t *testing.T) {

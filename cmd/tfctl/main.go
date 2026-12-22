@@ -19,6 +19,8 @@ import (
 	"os"
 
 	sdkaws "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 
 	"github.com/FelipeFuhr/ffreis-platform-cli/pkg/app"
@@ -47,11 +49,12 @@ type globals struct {
 	// Seams. Nil means the real AWS/terraform path; a test supplies fakes so the happy
 	// path is exercised without credentials or a terraform binary. Unexported, so no
 	// caller outside this package can redirect where a command actually goes.
-	loadConfig func(context.Context, string, string) (sdkaws.Config, error)
-	whoAmI     func(context.Context, sdkaws.Config) (string, error)
-	assumeRole func(context.Context, sdkaws.Config, string, string, string, string) (auth.RawCreds, error)
-	runPlan    func(context.Context, tfaction.PlanOptions) (tfaction.PlanResult, error)
-	runApply   func(context.Context, tfaction.ApplyOptions) (tfaction.ApplyResult, error)
+	loadConfig   func(context.Context, string, string) (sdkaws.Config, error)
+	whoAmI       func(context.Context, sdkaws.Config) (string, error)
+	assumeRole   func(context.Context, sdkaws.Config, string, string, string, string) (auth.RawCreds, error)
+	runPlan      func(context.Context, tfaction.PlanOptions) (tfaction.PlanResult, error)
+	runApply     func(context.Context, tfaction.ApplyOptions) (tfaction.ApplyResult, error)
+	roleExistsFn func(context.Context, sdkaws.Config, string) (bool, error)
 }
 
 func (g *globals) cfgLoader() func(context.Context, string, string) (sdkaws.Config, error) {
@@ -75,6 +78,25 @@ func (g *globals) assumer() func(context.Context, sdkaws.Config, string, string,
 	return func(ctx context.Context, cfg sdkaws.Config, callerARN, roleARN, region, session string) (auth.RawCreds, error) {
 		_, creds, err := auth.AssumeProjectRole(ctx, cfg, callerARN, roleARN, region, session, nil)
 		return creds, err
+	}
+}
+
+// roleExists measures whether a role is present, via iam:GetRole. Separate from the
+// AssumeRole probe because AccessDenied cannot distinguish absent from untrusted.
+func (g *globals) roleExists() func(context.Context, sdkaws.Config, string) (bool, error) {
+	if g.roleExistsFn != nil {
+		return g.roleExistsFn
+	}
+	return func(ctx context.Context, cfg sdkaws.Config, name string) (bool, error) {
+		_, err := iam.NewFromConfig(cfg).GetRole(ctx, &iam.GetRoleInput{RoleName: sdkaws.String(name)})
+		if err == nil {
+			return true, nil
+		}
+		var nse *iamtypes.NoSuchEntityException
+		if errors.As(err, &nse) {
+			return false, nil
+		}
+		return false, err
 	}
 }
 
