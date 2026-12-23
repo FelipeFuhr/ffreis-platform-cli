@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/FelipeFuhr/ffreis-platform-cli/pkg/project"
@@ -79,6 +80,9 @@ func doctorCmd(g *globals) *cobra.Command {
 
 func roleChecks(ctx context.Context, p project.Project) []check {
 	var out []check
+	// Two roots at the same depth share one envs directory, so the tfvars check below
+	// would otherwise report the same file once per root.
+	checkedTfvars := map[string]bool{}
 	for _, env := range p.EnvNames() {
 		e := p.Envs[env]
 		// An apply role is what makes the project operable by anything other than
@@ -106,14 +110,23 @@ func roleChecks(ctx context.Context, p project.Project) []check {
 		// receives it, so a presence check passes locally and the plan fails in CI. That
 		// is exactly how casaboa's roles ended up live in AWS with names nothing in the
 		// repo could resolve.
-		rel := filepath.Join("envs", env, "terraform.tfvars")
-		switch {
-		case !fileExists(filepath.Join(p.Root, rel)):
-			out = append(out, check{statusFail, rel,
-				"missing — the env declares a backend but no variable values"})
-		case !gitTracked(ctx, p.Root, rel):
-			out = append(out, check{statusFail, rel,
-				"present on disk but NOT committed — CI will never see it"})
+		// Per root, and under the root's OWN envs directory: that directory is the
+		// root module's sibling, not the repo top, which is what `terraform/stack`
+		// repos like ffreis-platform-org get wrong when the top is assumed.
+		for _, r := range p.Roots {
+			rel := filepath.Join(r.EnvsDir, env, "terraform.tfvars")
+			if checkedTfvars[rel] {
+				continue
+			}
+			checkedTfvars[rel] = true
+			switch {
+			case !fileExists(filepath.Join(p.Root, rel)):
+				out = append(out, check{statusFail, rel,
+					"missing — the env declares a backend but no variable values"})
+			case !gitTracked(ctx, p.Root, rel):
+				out = append(out, check{statusFail, rel,
+					"present on disk but NOT committed — CI will never see it"})
+			}
 		}
 	}
 	return out
@@ -194,14 +207,18 @@ func sonarRootCheck(p project.Project) []check {
 	if m == nil {
 		return nil
 	}
+	dirs := make([]string, 0, len(p.Roots))
+	for _, r := range p.Roots {
+		dirs = append(dirs, r.Dir)
+	}
 	for _, src := range strings.Split(m[1], ",") {
-		if strings.TrimSpace(src) == p.Stack {
+		if slices.Contains(dirs, strings.TrimSpace(src)) {
 			return []check{{statusOK, "sonar.sources", m[1]}}
 		}
 	}
 	return []check{{statusWarn, "sonar.sources",
 		fmt.Sprintf("%q does not include this repo's Terraform root %q — Sonar is analysing the wrong tree",
-			m[1], p.Stack)}}
+			m[1], strings.Join(dirs, ", "))}}
 }
 
 // gitEnv returns the current environment with git's hook-injected variables REMOVED.

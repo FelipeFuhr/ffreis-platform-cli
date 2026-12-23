@@ -162,6 +162,44 @@ func TestDoctorAcceptsDistinctSecretNamesInTheSameEnvironment(t *testing.T) {
 	}
 }
 
+func TestDoctorLooksForTfvarsBesideTheRootModuleNotAtTheRepoTop(t *testing.T) {
+	// ffreis-platform-org's shape: a polyglot Go+Terraform repo whose Terraform root is
+	// terraform/stack, so its envs live at terraform/envs. Looking at the repo top
+	// instead reports a missing tfvars file that is committed and exactly where every
+	// Makefile in the fleet already expects it.
+	body := strings.Replace(descriptor, "stack: infra\n", "stack: terraform/stack\n", 1)
+	root := chdirToProject(t, body)
+	write(t, root, "terraform/stack/main.tf", "# root module\n")
+	write(t, root, "terraform/envs/prod/terraform.tfvars", "x = 1\n")
+	gitInit(t, root, true)
+	out, err := runDoctor(t)
+	if err != nil {
+		t.Fatalf("doctor: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "0 failure(s)") {
+		t.Fatalf("tfvars beside the root module must satisfy the check:\n%s", out)
+	}
+}
+
+func TestDoctorChecksEveryDeclaredRoot(t *testing.T) {
+	// A second root with no committed variable values is still a root nothing can plan,
+	// so doctor must report it rather than stopping at the first.
+	body := strings.Replace(descriptor, "stack: infra\n",
+		"roots:\n  - dir: infra\n    name: main\n  - dir: terraform/stack\n    name: org\n", 1)
+	root := chdirToProject(t, body)
+	write(t, root, "terraform/stack/main.tf", "# root module\n")
+	write(t, root, "envs/prod/terraform.tfvars", "x = 1\n")
+	gitInit(t, root, true)
+	out, err := runDoctor(t)
+	if err == nil {
+		t.Fatalf("doctor should fail on the second root's missing tfvars:\n%s", out)
+	}
+	want := filepath.Join("terraform", "envs", "prod", "terraform.tfvars")
+	if !strings.Contains(out, want) {
+		t.Fatalf("expected %q to be reported missing:\n%s", want, out)
+	}
+}
+
 func TestDoctorFlagsSonarPointingAtTheWrongRoot(t *testing.T) {
 	// media-infra and ml-infra both shipped sonar.sources=infra from the generic
 	// template while their real root is stack/, so Sonar analysed nothing.
@@ -491,7 +529,7 @@ func writeBackendState(t *testing.T, stack, key string) {
 }
 
 func TestEnsureInitForEnvSkipsOnlyWhenAlreadyWiredToThisEnvironment(t *testing.T) {
-	p := project.Project{Slug: "petlook", Stack: "infra"}
+	p := project.Project{Slug: "petlook", Roots: []project.Root{{Dir: "infra"}}}
 	env := project.Env{StateKey: "petlook/dev/terraform.tfstate"}
 
 	t.Run("already wired to this environment runs no terraform", func(t *testing.T) {
