@@ -189,7 +189,13 @@ func whoamiCmd(g *globals) *cobra.Command {
 			out := cmd.OutOrStdout()
 			_, _ = fmt.Fprintf(out, "project       %s\n", p.Slug)
 			_, _ = fmt.Fprintf(out, "repo          %s\n", p.Repo)
-			_, _ = fmt.Fprintf(out, "stack         %s\n", p.Stack)
+			for _, r := range p.Roots {
+				label := "stack"
+				if len(p.Roots) > 1 {
+					label = "root " + r.Name
+				}
+				_, _ = fmt.Fprintf(out, "%-13s %s (envs %s)\n", label, r.Dir, r.EnvsDir)
+			}
 			_, _ = fmt.Fprintf(out, "tier          %s\n", p.Tier)
 			_, _ = fmt.Fprintf(out, "environments  %v\n", p.EnvNames())
 			ctx := "local"
@@ -236,9 +242,13 @@ func planCmd(g *globals) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			stack, err := p.Stack()
+			if err != nil {
+				return err
+			}
 			res, err := g.planner()(cmd.Context(), tfaction.PlanOptions{
 				Root:       p.Root,
-				Stack:      p.Stack,
+				Stack:      stack,
 				Env:        g.env,
 				Creds:      creds,
 				Stdin:      cmd.InOrStdin(),
@@ -273,9 +283,13 @@ func applyCmd(g *globals) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			stack, err := p.Stack()
+			if err != nil {
+				return err
+			}
 			res, err := g.applier()(cmd.Context(), tfaction.ApplyOptions{
 				Root:        p.Root,
-				Stack:       p.Stack,
+				Stack:       stack,
 				Env:         g.env,
 				Creds:       creds,
 				Stdin:       cmd.InOrStdin(),
@@ -312,6 +326,12 @@ func inCI() bool { return os.Getenv("GITHUB_ACTIONS") == "true" }
 func prepare(ctx context.Context, g *globals, purpose string) (project.Project, auth.RawCreds, error) {
 	p, err := loadProject()
 	if err != nil {
+		return project.Project{}, auth.RawCreds{}, err
+	}
+	// Resolved before any AWS call: a descriptor declaring several roots cannot be
+	// planned or applied until one is selected, and that is answerable from the repo
+	// alone. Deferring it would spend a role assumption to reach the same error.
+	if _, err := p.SoleRoot(); err != nil {
 		return project.Project{}, auth.RawCreds{}, err
 	}
 	if g.env == "" {
