@@ -302,7 +302,7 @@ endif
 	@echo "  PLATFORM NUKE — ORG=$(ORG)  ENV=$(ENV)"
 	@echo "  Destroying all infrastructure in reverse dependency order."
 	@echo "============================================================"
-	@read -p "Type 'nuke-all-$(ORG)' to confirm: " -r; \
+	@read -e -p "Type 'nuke-all-$(ORG)' to confirm: " -r; \
 	if [ "$$REPLY" != "nuke-all-$(ORG)" ]; then \
 		echo "Cancelled."; \
 		exit 1; \
