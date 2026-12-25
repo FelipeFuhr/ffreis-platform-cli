@@ -14,6 +14,23 @@ import (
 	"github.com/FelipeFuhr/ffreis-platform-cli/pkg/tfaction"
 )
 
+// TestMain pins GITHUB_ACTIONS off for the whole test binary.
+//
+// inCI() reads this variable, and platformOverrideAllowed refuses --as-platform
+// whenever it is set. Under `go test` on a GitHub runner the variable is "true",
+// so any test that drives prepare() took the refusal branch and failed in CI while
+// passing on every developer machine — which is exactly how
+// TestPrepareUnderAsPlatformSkipsTheProjectRole broke. Neutralising it once here
+// means a new test does not have to remember to do it; a test that genuinely
+// wants the CI branch still sets the variable itself with t.Setenv, which
+// overrides this and is restored afterwards.
+func TestMain(m *testing.M) {
+	if err := os.Unsetenv("GITHUB_ACTIONS"); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
+
 const descriptor = `project: petlook
 repo: ffreis-org/petlook-infra
 stack: infra
@@ -112,7 +129,6 @@ func TestEnvOrFallsBackOnlyWhenUnset(t *testing.T) {
 
 func TestWhoamiReportsTheRolesAndTheContext(t *testing.T) {
 	chdirToProject(t, descriptor)
-	t.Setenv("GITHUB_ACTIONS", "false")
 	g := &globals{accountID: "123456789012"}
 	cmd := whoamiCmd(g)
 	var out strings.Builder
@@ -287,7 +303,6 @@ func (f *fakeAWS) install(g *globals) {
 
 func TestPlanAssumesThePlanRoleAndOperatesThisStack(t *testing.T) {
 	chdirToProject(t, descriptor)
-	t.Setenv("GITHUB_ACTIONS", "false")
 	f := &fakeAWS{}
 	g := &globals{env: "prod", accountID: "123456789012"}
 	f.install(g)
@@ -308,7 +323,6 @@ func TestPlanAssumesThePlanRoleAndOperatesThisStack(t *testing.T) {
 
 func TestApplyAssumesTheApplyRole(t *testing.T) {
 	chdirToProject(t, descriptor)
-	t.Setenv("GITHUB_ACTIONS", "false")
 	f := &fakeAWS{}
 	g := &globals{env: "prod", accountID: "123456789012"}
 	f.install(g)
